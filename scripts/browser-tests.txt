@@ -158,3 +158,4 @@ tests/gated-launch.test.ts
 tests/network-log-bounded.test.ts
 tests/launch-gate-browser.test.ts
 tests/live-view-browser.test.ts
+tests/assessment-refund-browser.test.ts

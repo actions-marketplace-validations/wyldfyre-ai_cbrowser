@@ -511,7 +511,12 @@ export function registerAuditTools(server: McpServer, context?: ToolRegistration
           response.message = `Site is bot-blocked (${blockSignature || "empty DOM"}). Cannot assess cognitive experience. Try with stealth mode enabled or use a staging URL.`;
           response.duration = `${Date.now() - startTime}ms`;
           if (ownsBrowser) await browser.close();
-          return { content: [{ type: "text" as const, text: JSON.stringify(response, null, 2) }] };
+          // isError, so the charge is refunded (tier-gate.ts refunds only on
+          // isError): nothing was assessed. A paying account was billed for five
+          // runs that never saw its page (Cloudflare challenge, TLS failure,
+          // proxy refused) on 2026-12-10. cognitive_effort already returns
+          // isError for a blocked page. (2026-12-18)
+          return { isError: true, content: [{ type: "text" as const, text: JSON.stringify(response, null, 2) }] };
         }
 
         response.gate1 = { status: "accessible", pageTitle, elementCount };
@@ -769,7 +774,14 @@ export function registerAuditTools(server: McpServer, context?: ToolRegistration
       response.duration = `${Date.now() - startTime}ms`;
     }
 
-    return { content: [{ type: "text" as const, text: JSON.stringify(response, null, 2) }] };
+    // A run that never loaded the site (PROXY_BLOCKED, ERROR) is an isError
+    // result and so refunded, like BLOCKED above. COMPLETE is a result; so is
+    // UNQUALIFIED, which returned earlier after the gate 2 audit ran. (2026-12-18)
+    const reachedNothing = response.result === "ERROR" || response.result === "PROXY_BLOCKED";
+    return {
+      ...(reachedNothing ? { isError: true } : {}),
+      content: [{ type: "text" as const, text: JSON.stringify(response, null, 2) }],
+    };
   }));
 
   // ── Visual Cognitive Story ──
