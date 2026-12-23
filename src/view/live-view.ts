@@ -35,6 +35,8 @@ import { computeHeatmapLayer, computeTargetsLayer } from "./layers.js";
 export const VIEW_KEY_HEADER = "x-cbrowser-view-key";
 /** Keys alive at once. Each `cbrowser view` mints one; older ones stay valid until `view --stop`. */
 const MAX_KEYS = 8;
+/** A view link lasts 12 hours, or until `view --stop` or the daemon stops. */
+const KEY_TTL_MS = 12 * 60 * 60 * 1000;
 const MAX_INPUT_BODY = 64 * 1024;
 const MAX_EVENTS = 200;
 const MAX_TEXT = 1000;
@@ -101,11 +103,19 @@ export function parseViewEvent(raw: unknown): ViewEvent | null {
   }
 }
 
-/** A typed address without a scheme gets https://, as an address bar does. */
-export function normalizeAddress(input: string): string {
+/**
+ * A typed address without a scheme gets https://, as an address bar does.
+ * Anything but http and https is refused (null): the view key grants the page,
+ * not the files of the machine the daemon runs on, and file:, view-source:,
+ * javascript:, data: and chrome: would hand over exactly that.
+ */
+export function normalizeAddress(input: string): string | null {
   const s = input.trim();
-  if (/^[a-z][a-z0-9+.-]*:/i.test(s)) return s;
-  return `https://${s}`;
+  // host:port with no scheme ("localhost:3000") is an address, not a scheme.
+  const withScheme = /^[a-z][a-z0-9+.-]*:(?!\d)/i.test(s) ? s : "https://" + s;
+  let u: URL;
+  try { u = new URL(withScheme); } catch { return null; }
+  return u.protocol === "http:" || u.protocol === "https:" ? u.href : null;
 }
 
 interface Stream { res: ServerResponse; close(reason: string): void }
@@ -144,6 +154,8 @@ export class LiveView {
     const got = req.headers[VIEW_KEY_HEADER];
     if (typeof got !== "string") return false;
     const g = Buffer.from(got);
+    const now = Date.now();
+    for (const [k, minted] of [...this.keys]) if (now - minted > KEY_TTL_MS) this.keys.delete(k);
     for (const k of this.keys.keys()) {
       const b = Buffer.from(k);
       if (b.length === g.length && timingSafeEqual(b, g)) return true;
@@ -299,7 +311,9 @@ export class LiveView {
           case "key": await (e.a === "down" ? page.keyboard.down(e.key) : page.keyboard.up(e.key)); break;
           case "text": await page.keyboard.type(e.s); break;
           case "nav": {
-            const r = await this.host.navigate(normalizeAddress(e.url));
+            const target = normalizeAddress(e.url);
+            if (!target) { errors.push("only http and https addresses can be opened from the viewer"); continue; }
+            const r = await this.host.navigate(target);
             navigation = r;
             if (r.success === false) errors.push(r.error ?? r.message ?? "navigation did not land on that page");
             break;

@@ -12,7 +12,8 @@
  */
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { createServer } from "node:net";
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { firefox } from "playwright";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
@@ -56,14 +57,17 @@ async function freePort(): Promise<number> {
 }
 
 /** The CLI through bash with output in files: a detached daemon keeps pipes open. */
-async function cli(dir: string, ...args: string[]): Promise<{ code: number; stdout: string; stderr: string }> {
+async function cli(dir: string, ...rest: Array<string | Record<string, string>>): Promise<{ code: number; stdout: string; stderr: string }> {
+  // An optional env object right after `dir` overrides the defaults below.
+  const extraEnv = typeof rest[0] === "object" ? rest.shift() as Record<string, string> : {};
+  const args = rest as string[];
   const n = runSeq++;
   const out = join(dir, `out-${n}.txt`);
   const err = join(dir, `err-${n}.txt`);
   const codePath = join(dir, `code-${n}.txt`);
   const proc = Bun.spawn(
     ["bash", "-c", 'bun run "$0" "$@" > "$CB_OUT" 2> "$CB_ERR"; c=$?; echo $c > "$CB_CODE"; exit $c', CLI, ...args],
-    { env: { ...process.env, CBROWSER_DATA_DIR: dir, CB_OUT: out, CB_ERR: err, CB_CODE: codePath, DISPLAY: "", WAYLAND_DISPLAY: "" }, stdout: "ignore", stderr: "ignore" },
+    { env: { ...process.env, CBROWSER_DATA_DIR: dir, CB_OUT: out, CB_ERR: err, CB_CODE: codePath, DISPLAY: "", WAYLAND_DISPLAY: "", ...extraEnv }, stdout: "ignore", stderr: "ignore" },
   );
   const fromFile = (async () => {
     for (let i = 0; i < 2400; i++) {
@@ -283,6 +287,45 @@ describe("cbrowser view", () => {
     expect((await input([{ k: "eval", s: "alert(1)" }])).status).toBe(400);
   });
 
+  test("Anti: the address field opens only http and https", async () => {
+    for (const url of ["file:///etc/passwd", "javascript:alert(1)", "view-source:http://127.0.0.1/", "data:text/html,hi", "chrome://version"]) {
+      const r = await input([{ k: "nav", url }]);
+      expect(r.status).toBe(200);
+      expect(r.body.errors?.[0]).toContain("only http and https");
+      expect(r.body.navigation).toBeUndefined();
+    }
+  }, TIMEOUT);
+
+  test("the agent and the viewer drive the same page at once", async () => {
+    const s = openStream(viewBase, key);
+    await waitFor(() => s.msgs.find((m) => m.t === "frame"));
+    const before = hits.filter((h) => h.k === "click").length;
+    const agent = await cli(dataDir, "click", "#b");
+    expect(agent.code).toBe(0);
+    await input([{ k: "down", x: 180, y: 130, b: "left" }, { k: "up", x: 180, y: 130, b: "left" }]);
+    await waitFor(() => hits.filter((h) => h.k === "click").length >= before + 2);
+    const framesNow = s.msgs.filter((m) => m.t === "frame").length;
+    await input([{ k: "wheel", x: 300, y: 300, dx: 0, dy: 300 }]);
+    await waitFor(() => s.msgs.filter((m) => m.t === "frame").length > framesNow);
+    s.close();
+  }, TIMEOUT);
+
+  test("the opener gets the 0600 launcher file, never the link with the key", async () => {
+    const bin = mkdtempSync(join(tmpdir(), "cb-view-opener-"));
+    const argvFile = join(bin, "argv.txt");
+    writeFileSync(join(bin, "xdg-open"), `#!/bin/sh\nprintf '%s\\n' "$@" > "${argvFile}"\n`, { mode: 0o755 });
+    const r = await cli(dataDir, { PATH: `${bin}:${process.env.PATH}`, DISPLAY: ":0" }, "view", "--port", String(port));
+    expect(r.code).toBe(0);
+    expect(r.stdout).toContain("Opening the live view");
+    const newKey = (/#k=([A-Za-z0-9_-]+)/.exec(r.stdout) ?? [])[1] ?? "";
+    expect(newKey.length).toBeGreaterThanOrEqual(32);
+    const argv = await waitFor(() => existsSync(argvFile) && readFileSync(argvFile, "utf8"));
+    expect(argv.trim()).toBe(`file://${join(dataDir, "view-open.html")}`);
+    expect(argv).not.toContain(newKey);
+    expect(argv).not.toContain("#k=");
+    rmSync(bin, { recursive: true, force: true });
+  }, TIMEOUT);
+
   test("view --stop ends open streams and revokes the key", async () => {
     const s = openStream(viewBase, key);
     await waitFor(() => s.msgs.find((m) => m.t === "frame" || m.t === "meta"));
@@ -291,6 +334,27 @@ describe("cbrowser view", () => {
     expect(r.stdout).toContain("revoked");
     await waitFor(() => s.msgs.find((m) => m.t === "end" && m.reason === "stopped"));
     expect((await input([{ k: "move", x: 1, y: 1 }])).status).toBe(401);
+    expect(existsSync(join(dataDir, "view-open.html"))).toBe(false);
+  }, TIMEOUT);
+
+  test.skipIf(!existsSync(firefox.executablePath()))("firefox has no screencast; the screenshot loop streams frames", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "cb-live-view-ff-"));
+    try {
+      const p = await freePort();
+      expect((await cli(dir, "daemon", "start", "--port", String(p), "--browser", "firefox")).code).toBe(0);
+      const v = await cli(dir, "view", "--no-open", "--port", String(p), `${base}/`);
+      expect(v.code).toBe(0);
+      const k = (/#k=([A-Za-z0-9_-]+)/.exec(v.stdout) ?? [])[1] ?? "";
+      const s = openStream(`http://127.0.0.1:${p}`, k);
+      expect(await s.status).toBe(200);
+      await waitFor(() => s.msgs.filter((m) => m.t === "frame").length >= 3, 20_000);
+      const bytes = Buffer.from(s.msgs.find((m) => m.t === "frame")?.d ?? "", "base64");
+      expect([bytes[0], bytes[1]]).toEqual([0xff, 0xd8]);
+      s.close();
+    } finally {
+      await cli(dir, "daemon", "stop").catch(() => {});
+      rmSync(dir, { recursive: true, force: true });
+    }
   }, TIMEOUT);
 
   test("an open viewer keeps the daemon from idling out; without one it stops", async () => {

@@ -13,7 +13,7 @@
 
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { mkdirSync, renameSync, writeFileSync } from "node:fs";
+import { mkdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { userInfo } from "node:os";
 import { getPaths } from "../../config.js";
@@ -68,6 +68,7 @@ export async function runViewCommand(ctx: PreBrowserContext): Promise<void> {
       console.log("No daemon is running, so no view is open.");
       return;
     }
+    if (options.stop === true) rmSync(join(getPaths().dataDir, "view-open.html"), { force: true });
     const r = await sendToDaemon(options.stop === true ? "viewStop" : "viewStatus");
     if (!r.success) { console.error(`Error: ${r.error}`); process.exit(1); }
     const v = r.result as { revoked?: number; streams?: number; keys?: number; viewers?: number };
