@@ -30,6 +30,7 @@ import { executeNaturalLanguage } from "./analysis/index.js";
 import { defaultGeoRegion, getPaths, mergeConfig, type CBrowserConfig } from "./config.js";
 import { evaluateScriptRefusal } from "./security/script-gate.js";
 import { evaluateScript } from "./eval-script.js";
+import { LiveView } from "./view/live-view.js";
 
 const DEFAULT_PORT = 9222;
 const DAEMON_TIMEOUT_MS = 30 * 60 * 1000; // 30 minutes idle timeout
@@ -448,6 +449,17 @@ export async function runDaemonServer(
   let harRecording = false;
 
   /**
+   * `cbrowser view`: the daemon's page, live in the user's own browser, with
+   * mouse and keyboard input. Its key reaches only /view paths (src/view/).
+   */
+  const liveView = new LiveView({
+    getPage: async () => (await getBrowser()).getPage(),
+    navigate: async (url: string) => (await getBrowser()).navigate(url),
+    engine: () => engine,
+    activity: () => { resetIdleTimer(); },
+  });
+
+  /**
    * Ceiling on a single command. A wedged command used to present as an
    * indefinite silence on the client; now it comes back as an error naming the
    * command, so a regression is visible instead of looking like slowness.
@@ -749,6 +761,20 @@ export async function runDaemonServer(
           };
         }
 
+        case "viewStart": {
+          // The page first, so the browser exists before a viewer connects.
+          await b.getPage();
+          return { success: true, result: { key: liveView.mint(), port, engine } };
+        }
+
+        case "viewStop": {
+          return { success: true, result: liveView.stop() };
+        }
+
+        case "viewStatus": {
+          return { success: true, result: liveView.status() };
+        }
+
         default:
           return { success: false, error: `Unknown command: ${req.command}` };
       }
@@ -807,6 +833,10 @@ export async function runDaemonServer(
   });
 
   async function handleDaemonRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    // The live view answers before the CORS block: its paths send no CORS
+    // headers at all, so no other origin can call them (src/view/live-view.ts).
+    if (await liveView.handle(req, res)) return;
+
     // CORS headers - use request origin instead of wildcard
     const origin = req.headers.origin;
     if (origin) {
@@ -885,6 +915,7 @@ export async function runDaemonServer(
     if (idleTimer) {
       clearTimeout(idleTimer);
     }
+    liveView.stop();
     if (browser) {
       // A browser that fails to close must not stop the daemon from exiting
       // and clearing its state file; before, the rejection skipped both.
