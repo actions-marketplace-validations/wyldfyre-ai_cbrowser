@@ -99,7 +99,7 @@ export async function runViewCommand(ctx: PreBrowserContext): Promise<void> {
   const opened = options.open !== false && openInBrowser(launcher);
   console.log(opened ? "Opening the live view in your browser." : "Open this link in a browser on this machine:");
   console.log(`  ${link}`);
-  console.log("Anyone with this link can drive the browser. It works only on this machine and lasts until cbrowser view --stop or the daemon stops.");
+  console.log("Anyone with this link can drive the browser. It answers only on 127.0.0.1 (reach it from elsewhere through an SSH forward) and lasts 12 hours, or until cbrowser view --stop or the daemon stops.");
   const ssh = sshTunnelHint(state?.port ?? port);
   if (ssh) console.log(ssh);
   // The daemon this run may have started holds a log pipe open in this process.

@@ -118,6 +118,21 @@ export function normalizeAddress(input: string): string | null {
   return u.protocol === "http:" || u.protocol === "https:" ? u.href : null;
 }
 
+/** Pages the viewer shows and drives. Everything else is the machine's, not the page's. */
+export function viewable(url: string): boolean {
+  if (url === "about:blank") return true;
+  try {
+    const p = new URL(url).protocol;
+    return p === "http:" || p === "https:";
+  } catch {
+    return false;
+  }
+}
+
+const REVOKED = "this view link is not valid any more; run cbrowser view again";
+/** Open viewers at once; each one holds its own screencast. */
+const MAX_STREAMS = 6;
+
 interface Stream { res: ServerResponse; close(reason: string): void }
 
 export class LiveView {
@@ -150,17 +165,28 @@ export class LiveView {
     return { keys: this.keys.size, viewers: this.streams.size };
   }
 
-  private keyOk(req: IncomingMessage): boolean {
+  /** The key this request carries, when it is a live one; null otherwise. */
+  private keyOk(req: IncomingMessage): string | null {
     const got = req.headers[VIEW_KEY_HEADER];
-    if (typeof got !== "string") return false;
+    if (typeof got !== "string") return null;
     const g = Buffer.from(got);
-    const now = Date.now();
-    for (const [k, minted] of [...this.keys]) if (now - minted > KEY_TTL_MS) this.keys.delete(k);
     for (const k of this.keys.keys()) {
       const b = Buffer.from(k);
-      if (b.length === g.length && timingSafeEqual(b, g)) return true;
+      if (b.length === g.length && timingSafeEqual(b, g)) return this.valid(k) ? k : null;
     }
-    return false;
+    return null;
+  }
+
+  /**
+   * Still minted and not expired. Checked again after every await that a
+   * request or stream passes through, so `view --stop` and expiry also stop
+   * work admitted before them (cross-vendor audit, 2026-12-23).
+   */
+  private valid(key: string): boolean {
+    const minted = this.keys.get(key);
+    if (minted === undefined) return false;
+    if (Date.now() - minted > KEY_TTL_MS) { this.keys.delete(key); return false; }
+    return true;
   }
 
   /** Handle a /view request. Returns false when the path is not ours. */
@@ -182,14 +208,15 @@ export class LiveView {
     if (req.method === "GET" && path === "/view/app.js") return asset(res, VIEW_JS, "text/javascript; charset=utf-8");
     if (req.method === "GET" && path === "/view/app.css") return asset(res, VIEW_CSS, "text/css; charset=utf-8");
 
-    if (!this.keyOk(req)) {
-      send(res, 401, { error: "this view link is not valid any more; run cbrowser view again" });
+    const key = this.keyOk(req);
+    if (!key) {
+      send(res, 401, { error: REVOKED });
       return true;
     }
     this.host.activity();
 
-    if (req.method === "GET" && path === "/view/stream") { await this.stream(req, res); return true; }
-    if (req.method === "POST" && path === "/view/input") { await this.input(req, res); return true; }
+    if (req.method === "GET" && path === "/view/stream") { await this.stream(key, res); return true; }
+    if (req.method === "POST" && path === "/view/input") { await this.input(key, req, res); return true; }
     if (req.method === "POST" && path === "/view/layer") { await this.layer(req, res); return true; }
     if (req.method === "GET" && path === "/view/personas") {
       const { listPersonas } = await import("../personas.js");
@@ -200,8 +227,11 @@ export class LiveView {
     return true;
   }
 
-  private async stream(req: IncomingMessage, res: ServerResponse): Promise<void> {
+  private async stream(key: string, res: ServerResponse): Promise<void> {
+    // Each viewer holds its own screencast; a handful is plenty on one machine.
+    if (this.streams.size >= MAX_STREAMS) return send(res, 429, { error: `at most ${MAX_STREAMS} viewers at once` });
     const page = await this.host.getPage();
+    if (!this.valid(key)) return send(res, 401, { error: REVOKED });
     res.writeHead(200, {
       "Content-Type": "application/x-ndjson",
       "Cache-Control": "no-store",
@@ -210,16 +240,36 @@ export class LiveView {
     let open = true;
     let cdp: CDPSession | null = null;
     let poll: NodeJS.Timeout | null = null;
-    const keepalive = setInterval(() => this.host.activity(), KEEPALIVE_MS);
+    // Activity for the daemon, and the moment an expired or revoked key's
+    // stream ends (a key is otherwise checked only when a request arrives).
+    const keepalive = setInterval(() => {
+      if (!this.valid(key)) { stream.close("stopped"); return; }
+      this.host.activity();
+    }, KEEPALIVE_MS);
     const write = (msg: unknown): Promise<void> => new Promise((resolve) => {
       if (!open) return resolve();
       res.write(JSON.stringify(msg) + "\n", () => resolve());
     });
     const sendMeta = async () => {
       if (!open) return;
+      // A page the viewer may not show does not name itself either: a file:
+      // URL or title is the very thing the scheme rule keeps private.
+      if (!viewable(page.url())) { await write({ t: "meta", url: "", title: "" }); return; }
       let title = "";
       try { title = await page.title(); } catch { /* navigating */ }
       await write({ t: "meta", url: page.url(), title });
+    };
+    // Frames only of http, https and about:blank. The agent (or history) can
+    // put a file:, data:, view-source: or browser page in front of the viewer;
+    // it gets one "blocked" notice instead, and no pixels.
+    let blockedSent = false;
+    const sendFrame = async (d: string, w: number, h: number) => {
+      if (!viewable(page.url())) {
+        if (!blockedSent) { blockedSent = true; await write({ t: "blocked" }); }
+        return;
+      }
+      blockedSent = false;
+      await write({ t: "frame", d, w, h });
     };
     const onNav = (frame: { parentFrame(): unknown }) => { if (!frame.parentFrame()) void sendMeta(); };
     const onClose = () => stream.close("page closed");
@@ -254,15 +304,19 @@ export class LiveView {
     // so a still page would otherwise show an empty viewer.
     const size = await viewportOf(page);
     try {
-      const shot = await page.screenshot({ type: "jpeg", quality: 70 });
-      await write({ t: "frame", d: shot.toString("base64"), w: size.w, h: size.h });
+      if (viewable(page.url())) {
+        const shot = await page.screenshot({ type: "jpeg", quality: 70 });
+        await sendFrame(shot.toString("base64"), size.w, size.h);
+      } else {
+        await sendFrame("", size.w, size.h);
+      }
     } catch { /* the screencast or the loop below will send one */ }
 
     if (this.host.engine() === "chromium") {
       cdp = await page.context().newCDPSession(page);
       cdp.on("Page.screencastFrame", (ev: { data: string; sessionId: number; metadata?: { deviceWidth?: number; deviceHeight?: number } }) => {
         const c = cdp;
-        void write({ t: "frame", d: ev.data, w: ev.metadata?.deviceWidth ?? size.w, h: ev.metadata?.deviceHeight ?? size.h })
+        void sendFrame(ev.data, ev.metadata?.deviceWidth ?? size.w, ev.metadata?.deviceHeight ?? size.h)
           .then(() => c?.send("Page.screencastFrameAck", { sessionId: ev.sessionId }).catch(() => {}));
       });
       await cdp.send("Page.startScreencast", { format: "jpeg", quality: 70, everyNthFrame: 1 });
@@ -271,8 +325,12 @@ export class LiveView {
         if (!open) return;
         try {
           const s = await viewportOf(page);
-          const shot = await page.screenshot({ type: "jpeg", quality: 60 });
-          await write({ t: "frame", d: shot.toString("base64"), w: s.w, h: s.h });
+          if (viewable(page.url())) {
+            const shot = await page.screenshot({ type: "jpeg", quality: 60 });
+            await sendFrame(shot.toString("base64"), s.w, s.h);
+          } else {
+            await sendFrame("", s.w, s.h);
+          }
         } catch { /* page navigating; try again */ }
         if (open) poll = setTimeout(() => void tick(), POLL_MS);
       };
@@ -280,7 +338,7 @@ export class LiveView {
     }
   }
 
-  private async input(req: IncomingMessage, res: ServerResponse): Promise<void> {
+  private async input(key: string, req: IncomingMessage, res: ServerResponse): Promise<void> {
     const body = await readBody(req, MAX_INPUT_BODY);
     if (body === null) return send(res, 413, { error: "input batch too large" });
     let parsed: unknown;
@@ -290,9 +348,12 @@ export class LiveView {
     const events = list.map(parseViewEvent);
     if (events.some((e) => e === null)) return send(res, 400, { error: "malformed event" });
 
-    const run = this.queue.then(() => this.apply(events as ViewEvent[]));
+    // The key is checked again when the batch's turn comes: a batch queued
+    // before `view --stop` must not run after it.
+    const run = this.queue.then(() => (this.valid(key) ? this.apply(events as ViewEvent[]) : null));
     this.queue = run.catch(() => {});
     const result = await run;
+    if (result === null) return send(res, 401, { error: REVOKED });
     send(res, 200, result);
   }
 
@@ -302,6 +363,11 @@ export class LiveView {
     let applied = 0;
     let navigation: unknown;
     for (const e of events) {
+      // On a page the viewer may not show, only typing a new address works.
+      if (e.k !== "nav" && !viewable(page.url())) {
+        errors.push(`${e.k}: this page can't be used from the viewer; type an http or https address to leave it`);
+        continue;
+      }
       try {
         switch (e.k) {
           case "move": await page.mouse.move(e.x, e.y); break;
@@ -335,6 +401,8 @@ export class LiveView {
     let parsed: { name?: unknown; persona?: unknown } = {};
     try { parsed = JSON.parse(body ?? "{}"); } catch { return send(res, 400, { error: "not JSON" }); }
     const page = await this.host.getPage();
+    // A file: listing's link labels are file names: no layers off http(s).
+    if (!viewable(page.url())) return send(res, 409, { error: "no layers on a page the viewer can't show" });
     if (parsed.name === "targets") return send(res, 200, await computeTargetsLayer(page));
     if (parsed.name === "heatmap") {
       const persona = typeof parsed.persona === "string" && parsed.persona.length <= 80 ? parsed.persona : "first-timer";

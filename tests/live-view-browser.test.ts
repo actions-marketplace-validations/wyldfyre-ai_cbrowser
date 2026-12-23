@@ -13,7 +13,7 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { createServer } from "node:net";
 import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { firefox } from "playwright";
+import { chromium, firefox } from "playwright";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
@@ -220,10 +220,12 @@ describe("cbrowser view", () => {
     }
   });
 
-  test("the stream delivers JPEG frames of the daemon's page and its URL", async () => {
+  test("the stream delivers JPEG frames of the daemon's page and its URL, the first within 5 s", async () => {
+    const t0 = Date.now();
     const s = openStream(viewBase, key);
     expect(await s.status).toBe(200);
     const frame = await waitFor(() => s.msgs.find((m) => m.t === "frame"), 10_000);
+    expect(Date.now() - t0).toBeLessThan(5000);
     const bytes = Buffer.from(frame.d ?? "", "base64");
     expect(bytes[0]).toBe(0xff);
     expect(bytes[1]).toBe(0xd8);
@@ -308,6 +310,62 @@ describe("cbrowser view", () => {
     await input([{ k: "wheel", x: 300, y: 300, dx: 0, dy: 300 }]);
     await waitFor(() => s.msgs.filter((m) => m.t === "frame").length > framesNow);
     s.close();
+  }, TIMEOUT);
+
+  test("Anti: a file: page the agent opened gets no pixels, no URL, no input and no layers", async () => {
+    const s = openStream(viewBase, key);
+    await waitFor(() => s.msgs.find((m) => m.t === "frame"));
+    const agent = await cli(dataDir, "navigate", "file:///etc/hostname");
+    expect(agent.code).toBe(0);
+    const blockedAt = await waitFor(() => { const i = s.msgs.findIndex((m) => m.t === "blocked"); return i >= 0 ? i + 1 : 0; });
+    await new Promise((r) => setTimeout(r, 1000));
+    const after = s.msgs.slice(blockedAt - 1);
+    expect(after.some((m) => m.t === "frame")).toBe(false);
+    expect(after.some((m) => m.t === "meta" && (m.url ?? "").startsWith("file:"))).toBe(false);
+    const click = await input([{ k: "down", x: 10, y: 10, b: "left" }, { k: "back" }]);
+    expect(click.body.applied).toBe(0);
+    expect(click.body.errors?.[0]).toContain("can't be used from the viewer");
+    const layer = await fetch(`${viewBase}/view/layer`, { method: "POST", headers: { "x-cbrowser-view-key": key, "Content-Type": "application/json" }, body: JSON.stringify({ name: "targets" }) });
+    expect(layer.status).toBe(409);
+    // Typing an http address still leaves the page, and frames come back.
+    await input([{ k: "nav", url: `${base}/` }]);
+    await waitFor(() => s.msgs.slice(blockedAt).some((m) => m.t === "frame"));
+    s.close();
+  }, TIMEOUT);
+
+  test("through the viewer page itself: canvas clicks, fast typing in order, and the wheel reach the page", async () => {
+    const s = openStream(viewBase, key);
+    const frame = await waitFor(() => s.msgs.find((m) => m.t === "frame"));
+    s.close();
+    const viewW = frame.w ?? 1280;
+    const viewH = frame.h ?? 800;
+    const b = await chromium.launch();
+    try {
+      const viewer = await b.newPage({ viewport: { width: 1000, height: 900 } });
+      await viewer.goto(link);
+      await viewer.waitForFunction(() => document.getElementById("status")?.textContent === "Live", undefined, { timeout: 15_000 });
+      await viewer.waitForTimeout(500);
+      const rect = await viewer.evaluate(() => { const r = document.getElementById("screen")!.getBoundingClientRect(); return { x: r.left, y: r.top, w: r.width, h: r.height }; });
+      // Page coordinates to viewer coordinates: the canvas is scaled to fit.
+      const at = (x: number, y: number) => ({ x: rect.x + (x / viewW) * rect.w, y: rect.y + (y / viewH) * rect.h });
+      const clicksBefore = hits.filter((h) => h.k === "click").length;
+      const button = at(180, 130);
+      await viewer.mouse.click(button.x, button.y);
+      await waitFor(() => hits.filter((h) => h.k === "click").length > clicksBefore);
+      const field = at(250, 240);
+      await viewer.mouse.click(field.x, field.y);
+      await viewer.waitForTimeout(300);
+      await viewer.keyboard.type("abcdefghij", { delay: 0 });
+      await viewer.keyboard.type("XyZ", { delay: 0 });
+      await waitFor(() => hits.some((h) => h.k === "text" && h.v === "abcdefghijXyZ"), 10_000);
+      const mid = at(300, 300);
+      await viewer.mouse.move(mid.x, mid.y);
+      await viewer.mouse.wheel(0, 400);
+      await waitFor(() => hits.some((h) => h.k === "scroll" && Number(h.v) >= 300));
+      expect(viewer.url()).toBe(`${viewBase}/view`);
+    } finally {
+      await b.close();
+    }
   }, TIMEOUT);
 
   test("the opener gets the 0600 launcher file, never the link with the key", async () => {

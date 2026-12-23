@@ -217,11 +217,30 @@ export const VIEW_JS: string = `"use strict";
   }
 
   function handle(msg) {
-    if (msg.t === "frame") { showFrame(msg); return; }
+    if (msg.t === "frame") {
+      if (statusEl.textContent === "This page is not shown in the viewer") setStatus("Live");
+      showFrame(msg);
+      return;
+    }
     if (msg.t === "meta") {
       if (document.activeElement !== address) address.value = msg.url || "";
       document.title = (msg.title ? msg.title + " - " : "") + "cbrowser live view";
       scheduleLayers(400);
+      return;
+    }
+    if (msg.t === "blocked") {
+      // No pixels of a file:, data: or browser page are sent; say why.
+      ctx.fillStyle = getComputedStyle(document.body).backgroundColor;
+      ctx.fillRect(0, 0, screen.width, screen.height);
+      ctx.fillStyle = getComputedStyle(document.body).color;
+      ctx.font = Math.round(screen.width / 48) + "px system-ui, sans-serif";
+      ctx.fillText("This page is not shown in the viewer: only http and https pages are.", screen.width * 0.05, screen.height * 0.45);
+      ctx.fillText("Type an http or https address above to leave it.", screen.width * 0.05, screen.height * 0.45 + screen.width / 30);
+      address.value = "";
+      layers.heatmap = null;
+      layers.targets = null;
+      drawOverlay();
+      setStatus("This page is not shown in the viewer", true);
       return;
     }
     if (msg.t === "end" && msg.reason === "stopped") {
@@ -269,9 +288,14 @@ export const VIEW_JS: string = `"use strict";
     if (!flushScheduled) { flushScheduled = true; requestAnimationFrame(flush); }
   }
 
+  // One batch in flight at a time. Parallel POSTs can reach the daemon out of
+  // order (a browser opens several connections), and a Shift down landing
+  // after the letter it was meant to change is a wrong keystroke.
+  var sending = false;
   function flush() {
     flushScheduled = false;
-    if (!pending.length || stopped) return;
+    if (sending || !pending.length || stopped) return;
+    sending = true;
     var events = pending.splice(0, 200);
     fetch("/view/input", { method: "POST", headers: headers(true), body: JSON.stringify({ events: events }) })
       .then(function (res) {
@@ -282,8 +306,11 @@ export const VIEW_JS: string = `"use strict";
         if (r && r.errors && r.errors.length) setStatus(r.errors[0], true);
         else if (r && !stopped) setStatus("Live");
       })
-      .catch(function () { setStatus("Input did not reach the browser", true); });
-    if (pending.length) { flushScheduled = true; requestAnimationFrame(flush); }
+      .catch(function () { setStatus("Input did not reach the browser", true); })
+      .then(function () {
+        sending = false;
+        if (pending.length) flush();
+      });
   }
 
   function toView(e) {
