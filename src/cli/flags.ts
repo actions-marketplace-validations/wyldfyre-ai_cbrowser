@@ -83,6 +83,7 @@ const COMMAND_FLAGS: Record<string, string[]> = {
   // this command deletes credentials, so "--kep-config did nothing" is a bad
   // way to find out.
   uninstall: ["yes", "keep-config"],
+  view: ["open", "stop", "status", "port"],
   evaluate: ["file", "arg", "json", "raw", "wait-for", "timeout", "expect-truthy", "force"],
   eval: ["file", "arg", "json", "raw", "wait-for", "timeout", "expect-truthy", "force"],
   keyboard: ["delay", "selector", "hold", "repeat", "text", "force"],

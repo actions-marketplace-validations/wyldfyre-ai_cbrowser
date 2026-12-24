@@ -243,6 +243,21 @@ export async function startBrowser(this: CBrowser): Promise<void> {
 
   launchArgs.push(...webRtc.args);
 
+  // CBROWSER_CHROMIUM_SANDBOX=1 keeps Chromium's own sandbox on: no
+  // --no-sandbox from us, and chromiumSandbox so Playwright adds none either.
+  // Set by the public live view's service (a browser the internet can steer).
+  // It needs user namespaces: on Ubuntu, an AppArmor profile that allows
+  // userns for the Chromium binary; without one the launch fails ("Chromium
+  // sandboxing failed!") instead of quietly running unsandboxed.
+  const sandboxOn = this.config.browser === "chromium" && process.env.CBROWSER_CHROMIUM_SANDBOX === "1";
+  if (sandboxOn) {
+    for (const flag of ["--no-sandbox", "--disable-setuid-sandbox"]) {
+      const i = launchArgs.indexOf(flag);
+      if (i >= 0) launchArgs.splice(i, 1);
+    }
+  }
+  const sandboxLaunch = sandboxOn ? { chromiumSandbox: true } : {};
+
   // Build proxy options for Playwright if configured. A proxy with a login is
   // reached through a local forwarder that holds the login, because
   // Playwright hands a launch proxy's login to every site in chromium and
@@ -275,6 +290,7 @@ export async function startBrowser(this: CBrowser): Promise<void> {
         ...contextOptions,
         ...proxyOptions,
         ...privacyLaunch,
+        ...sandboxLaunch,
       });
       this.context = isSessionBrowser(this) ? await launchContext() : await gatedLaunch(launchContext, onContextGone);
       await addPrivacyInitScript(this.context, privacy);
@@ -311,6 +327,7 @@ export async function startBrowser(this: CBrowser): Promise<void> {
         env: this.config.launchEnv ? { ...process.env, ...this.config.launchEnv } as Record<string, string> : undefined,
         ...proxyOptions,
         ...privacyLaunch,
+        ...sandboxLaunch,
       });
       this.browser = isSessionBrowser(this) ? await launchPlain() : await gatedLaunch(launchPlain, onBrowserGone);
       this.context = await this.browser.newContext(contextOptions);

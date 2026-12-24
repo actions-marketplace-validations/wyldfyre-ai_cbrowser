@@ -61,6 +61,7 @@ const ALLOWED: Record<string, { uses: number; reason: string }> = {
   "mcp-tools/base/visual-testing-tools.ts": { uses: 1, reason: `${CMS}: the account's personas` },
   "mcp-tools/base/security-tools.ts": { uses: 1, reason: "security_audit's scan of this server itself at localhost:PORT, taken only when no mcp_url is given" },
   "daemon.ts": { uses: 3, reason: "CLI only: the local daemon on 127.0.0.1" },
+  "view/public-access.ts": { uses: 1, reason: "daemon only, public live view: the Cloudflare Access team's signing keys at https://<team>/cdn-cgi/access/certs, a host the operator configured" },
   "webhooks.ts": { uses: 1, reason: "CLI only: a webhook URL the operator stored, sent with redirect: error" },
   "cli/commands/testing.ts": { uses: 1, reason: "CLI only: the webhook test" },
   "oauth-signup.ts": { uses: 2, reason: `${CMS}: sign-up while connecting (send-code, verify-code, register)` },

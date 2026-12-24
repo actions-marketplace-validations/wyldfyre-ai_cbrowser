@@ -6,6 +6,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 
+## [21.7.0](https://github.com/wyldfyre-ai/cbrowser/compare/v21.6.3...v21.7.0) (2026-12-24)
+
+### Added
+
+* **browser:** CBROWSER_CHROMIUM_SANDBOX=1 keeps Chromium's sandbox on ([cac727c](https://github.com/wyldfyre-ai/cbrowser/commit/cac727c9019a9dba6d7c11c3865614d83e86290a))
+* **view:** a public live view behind Cloudflare Access ([89d6ce9](https://github.com/wyldfyre-ai/cbrowser/commit/89d6ce999fabc9bdb55772ec73bd188037ac508e))
+* **view:** watch and drive the daemon's browser from your own browser ([e558b02](https://github.com/wyldfyre-ai/cbrowser/commit/e558b0224f56ef67a08c21c6406c2114515dfd6a))
+
+### Fixed
+
+* **view:** a public view's browser goes through the egress gate ([1bfc4ef](https://github.com/wyldfyre-ai/cbrowser/commit/1bfc4ef8ffb3c11de3346b4ab889ab6d5423a84c))
+* **view:** open only http and https from the viewer, and expire links ([a14000e](https://github.com/wyldfyre-ai/cbrowser/commit/a14000e86f4a261e3fff1f492938dcd61c83cce4))
+* **view:** stop admitted work on revoke, keep non-web pages private, order input ([b97c2fc](https://github.com/wyldfyre-ai/cbrowser/commit/b97c2fca9b9c5515c2800f1dd9d4df049fa9913c))
+
 ## [21.6.3](https://github.com/wyldfyre-ai/cbrowser/compare/v21.6.2...v21.6.3) (2026-11-24)
 
 ### Fixed

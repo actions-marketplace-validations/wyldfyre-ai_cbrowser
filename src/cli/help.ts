@@ -735,6 +735,13 @@ DAEMON MODE
     --timeout <min>           Idle timeout: minutes, or 90s / 45m / 2h (default: 30)
   daemon stop                 Stop the running daemon
   daemon status               Check if daemon is running (exits 1 when it is not)
+  view [url]                  Watch the daemon's browser live in your own browser and
+                              drive it with mouse and keyboard (starts the daemon if
+                              needed). Layers: attention heatmap per persona, click
+                              targets under 24 px, your clicks
+    --no-open                 Print the link instead of opening it
+    --status                  Count valid view links and connected viewers
+    --stop                    Revoke every view link and close every viewer
   daemon run                  Run daemon in foreground (internal use)
     Note: while the daemon runs, navigate, click, fill, hover, type, press,
           keyboard, drag, upload, screenshot, extract, run, scroll, evaluate,

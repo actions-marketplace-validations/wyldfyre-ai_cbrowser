@@ -26,6 +26,7 @@ import type { CommandContext, PreBrowserContext } from "./context.js";
 import { runAskCommand } from "./commands/ask.js";
 import { runConfigCommand, runUninstallCommand, runInstallSkillCommand, runInstallBrowsersCommand } from "./commands/setup.js";
 import { runDaemonCommand, routeToDaemon } from "./commands/daemon.js";
+import { runViewCommand } from "./commands/view.js";
 import { runInteractionCommand } from "./commands/interaction.js";
 import { runAutomationCommand } from "./commands/automation.js";
 import { runCognitiveCommand } from "./commands/cognitive.js";
@@ -250,6 +251,11 @@ export async function main(): Promise<void> {
 
   if (command === "daemon") {
     await runDaemonCommand(preCtx);
+    return;
+  }
+
+  if (command === "view") {
+    await runViewCommand(preCtx);
     return;
   }
 
