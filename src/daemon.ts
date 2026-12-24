@@ -31,6 +31,7 @@ import { defaultGeoRegion, getPaths, mergeConfig, type CBrowserConfig } from "./
 import { evaluateScriptRefusal } from "./security/script-gate.js";
 import { evaluateScript } from "./eval-script.js";
 import { LiveView } from "./view/live-view.js";
+import { publicViewConfigFromEnv } from "./view/public-access.js";
 
 const DEFAULT_PORT = 9222;
 const DAEMON_TIMEOUT_MS = 30 * 60 * 1000; // 30 minutes idle timeout
@@ -412,10 +413,14 @@ export async function runDaemonServer(
     if (idleTimer) {
       clearTimeout(idleTimer);
     }
+    // 0 (or less) never idles out: a service-managed daemon that holds a
+    // public view stays up. Past setTimeout's 32-bit ceiling Node would fire
+    // at once, so a longer timeout is clamped to the ceiling (about 24.8 days).
+    if (!(idleTimeoutMs > 0)) { idleTimer = null; return; }
     idleTimer = setTimeout(async () => {
       console.log(`[${new Date().toISOString()}] Daemon idle timeout, shutting down...`);
       await shutdown();
-    }, idleTimeoutMs);
+    }, Math.min(idleTimeoutMs, 2_147_483_647));
   };
 
   const updateState = () => {
@@ -452,12 +457,14 @@ export async function runDaemonServer(
    * `cbrowser view`: the daemon's page, live in the user's own browser, with
    * mouse and keyboard input. Its key reaches only /view paths (src/view/).
    */
+  // A public view (CBROWSER_VIEW_PUBLIC_HOST and the Access settings) or none.
+  // A partial set throws here, before the daemon listens: fail closed.
   const liveView = new LiveView({
     getPage: async () => (await getBrowser()).getPage(),
     navigate: async (url: string) => (await getBrowser()).navigate(url),
     engine: () => engine,
     activity: () => { resetIdleTimer(); },
-  });
+  }, { public: publicViewConfigFromEnv() });
 
   /**
    * Ceiling on a single command. A wedged command used to present as an
@@ -764,7 +771,7 @@ export async function runDaemonServer(
         case "viewStart": {
           // The page first, so the browser exists before a viewer connects.
           await b.getPage();
-          return { success: true, result: { key: liveView.mint(), port, engine } };
+          return { success: true, result: { key: liveView.mint(), port, engine, publicUrl: liveView.publicUrl() } };
         }
 
         case "viewStop": {

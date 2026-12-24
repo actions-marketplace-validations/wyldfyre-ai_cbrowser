@@ -31,6 +31,7 @@ import { randomBytes, timingSafeEqual } from "node:crypto";
 import type { Page, CDPSession } from "playwright";
 import { VIEW_HTML, VIEW_JS, VIEW_CSS } from "./assets.js";
 import { computeHeatmapLayer, computeTargetsLayer } from "./layers.js";
+import { AccessVerifier, PrivateHostCheck, isRemoteRequest, type PublicViewConfig } from "./public-access.js";
 
 export const VIEW_KEY_HEADER = "x-cbrowser-view-key";
 /** Keys alive at once. Each `cbrowser view` mints one; older ones stay valid until `view --stop`. */
@@ -142,7 +143,40 @@ export class LiveView {
   private queue: Promise<unknown> = Promise.resolve();
   private heatmapBusy = false;
 
-  constructor(private host: LiveViewHost) {}
+  private publicCfg: PublicViewConfig | null;
+  private verifier: AccessVerifier | null;
+  private privateHosts: PrivateHostCheck;
+
+  /**
+   * `opts.public` turns on the public view (src/view/public-access.ts): a
+   * request through the tunnel needs a Cloudflare Access token, reaches only
+   * /view, and never sees or drives a page on a private address.
+   */
+  constructor(private host: LiveViewHost, opts: { public?: PublicViewConfig | null; verifier?: AccessVerifier; privateHosts?: PrivateHostCheck } = {}) {
+    this.publicCfg = opts.public ?? null;
+    this.verifier = this.publicCfg ? (opts.verifier ?? new AccessVerifier(this.publicCfg)) : null;
+    this.privateHosts = opts.privateHosts ?? new PrivateHostCheck();
+  }
+
+  /** The public view's address, when there is one. */
+  publicUrl(): string | null {
+    return this.publicCfg ? `https://${this.publicCfg.host}/view` : null;
+  }
+
+  /**
+   * May this viewer see and drive the page at `url`? Loopback viewers: any
+   * http(s) page. Remote viewers: not a page on this machine or a private
+   * network, which the browser can reach and the internet must not.
+   */
+  private async shows(url: string, remote: boolean): Promise<boolean> {
+    if (!viewable(url)) return false;
+    if (!remote || url === "about:blank") return true;
+    try {
+      return !(await this.privateHosts.isPrivate(new URL(url).hostname));
+    } catch {
+      return false;
+    }
+  }
 
   /** Mint a view key. The oldest is dropped past MAX_KEYS. */
   mint(): string {
@@ -192,11 +226,23 @@ export class LiveView {
   /** Handle a /view request. Returns false when the path is not ours. */
   async handle(req: IncomingMessage, res: ServerResponse): Promise<boolean> {
     const path = (req.url ?? "").split("?")[0];
-    if (path !== "/view" && !path.startsWith("/view/")) return false;
+    const remote = isRemoteRequest(req, this.publicCfg);
+    const isView = path === "/view" || path.startsWith("/view/");
+    // Through the tunnel, only /view exists: /command and /shutdown are this
+    // machine's, whatever token a request might carry.
+    if (remote && !isView) { send(res, 404, { error: "not found" }); return true; }
+    if (!isView) return false;
 
-    // DNS rebinding: a page on another name that resolves to 127.0.0.1 reaches
-    // this port with its own Host. Only the loopback names are ours.
-    if (!HOST_OK.test(req.headers.host ?? "")) {
+    if (remote) {
+      // Cloudflare's proxy headers on a daemon with no public view mean a
+      // tunnel points here that nobody configured for it: refuse.
+      if (!this.publicCfg || !this.verifier) { send(res, 403, { error: "this daemon has no public view" }); return true; }
+      const why = await this.verifier.check(header(req, "cf-access-jwt-assertion"));
+      if (why) { send(res, 403, { error: why }); return true; }
+    } else if (!HOST_OK.test(req.headers.host ?? "")) {
+      // DNS rebinding: a page on another name that resolves to 127.0.0.1 reaches
+      // this port with its own Host. Only the loopback names (and the public
+      // name, through Access, above) are ours.
       send(res, 403, { error: "forbidden host" });
       return true;
     }
@@ -215,9 +261,9 @@ export class LiveView {
     }
     this.host.activity();
 
-    if (req.method === "GET" && path === "/view/stream") { await this.stream(key, res); return true; }
-    if (req.method === "POST" && path === "/view/input") { await this.input(key, req, res); return true; }
-    if (req.method === "POST" && path === "/view/layer") { await this.layer(req, res); return true; }
+    if (req.method === "GET" && path === "/view/stream") { await this.stream(key, res, remote); return true; }
+    if (req.method === "POST" && path === "/view/input") { await this.input(key, req, res, remote); return true; }
+    if (req.method === "POST" && path === "/view/layer") { await this.layer(req, res, remote); return true; }
     if (req.method === "GET" && path === "/view/personas") {
       const { listPersonas } = await import("../personas.js");
       send(res, 200, { personas: listPersonas() });
@@ -227,7 +273,7 @@ export class LiveView {
     return true;
   }
 
-  private async stream(key: string, res: ServerResponse): Promise<void> {
+  private async stream(key: string, res: ServerResponse, remote: boolean): Promise<void> {
     // Each viewer holds its own screencast; a handful is plenty on one machine.
     if (this.streams.size >= MAX_STREAMS) return send(res, 429, { error: `at most ${MAX_STREAMS} viewers at once` });
     const page = await this.host.getPage();
@@ -254,7 +300,7 @@ export class LiveView {
       if (!open) return;
       // A page the viewer may not show does not name itself either: a file:
       // URL or title is the very thing the scheme rule keeps private.
-      if (!viewable(page.url())) { await write({ t: "meta", url: "", title: "" }); return; }
+      if (!(await this.shows(page.url(), remote))) { await write({ t: "meta", url: "", title: "" }); return; }
       let title = "";
       try { title = await page.title(); } catch { /* navigating */ }
       await write({ t: "meta", url: page.url(), title });
@@ -264,7 +310,7 @@ export class LiveView {
     // it gets one "blocked" notice instead, and no pixels.
     let blockedSent = false;
     const sendFrame = async (d: string, w: number, h: number) => {
-      if (!viewable(page.url())) {
+      if (!(await this.shows(page.url(), remote))) {
         if (!blockedSent) { blockedSent = true; await write({ t: "blocked" }); }
         return;
       }
@@ -304,7 +350,7 @@ export class LiveView {
     // so a still page would otherwise show an empty viewer.
     const size = await viewportOf(page);
     try {
-      if (viewable(page.url())) {
+      if (await this.shows(page.url(), remote)) {
         const shot = await page.screenshot({ type: "jpeg", quality: 70 });
         await sendFrame(shot.toString("base64"), size.w, size.h);
       } else {
@@ -325,7 +371,7 @@ export class LiveView {
         if (!open) return;
         try {
           const s = await viewportOf(page);
-          if (viewable(page.url())) {
+          if (await this.shows(page.url(), remote)) {
             const shot = await page.screenshot({ type: "jpeg", quality: 60 });
             await sendFrame(shot.toString("base64"), s.w, s.h);
           } else {
@@ -338,7 +384,7 @@ export class LiveView {
     }
   }
 
-  private async input(key: string, req: IncomingMessage, res: ServerResponse): Promise<void> {
+  private async input(key: string, req: IncomingMessage, res: ServerResponse, remote: boolean): Promise<void> {
     const body = await readBody(req, MAX_INPUT_BODY);
     if (body === null) return send(res, 413, { error: "input batch too large" });
     let parsed: unknown;
@@ -350,22 +396,22 @@ export class LiveView {
 
     // The key is checked again when the batch's turn comes: a batch queued
     // before `view --stop` must not run after it.
-    const run = this.queue.then(() => (this.valid(key) ? this.apply(events as ViewEvent[]) : null));
+    const run = this.queue.then(() => (this.valid(key) ? this.apply(events as ViewEvent[], remote) : null));
     this.queue = run.catch(() => {});
     const result = await run;
     if (result === null) return send(res, 401, { error: REVOKED });
     send(res, 200, result);
   }
 
-  private async apply(events: ViewEvent[]): Promise<{ applied: number; errors: string[]; navigation?: unknown }> {
+  private async apply(events: ViewEvent[], remote: boolean): Promise<{ applied: number; errors: string[]; navigation?: unknown }> {
     const page = await this.host.getPage();
     const errors: string[] = [];
     let applied = 0;
     let navigation: unknown;
     for (const e of events) {
       // On a page the viewer may not show, only typing a new address works.
-      if (e.k !== "nav" && !viewable(page.url())) {
-        errors.push(`${e.k}: this page can't be used from the viewer; type an http or https address to leave it`);
+      if (e.k !== "nav" && !(await this.shows(page.url(), remote))) {
+        errors.push(`${e.k}: this page can't be used from the viewer; type a public http or https address to leave it`);
         continue;
       }
       try {
@@ -379,6 +425,10 @@ export class LiveView {
           case "nav": {
             const target = normalizeAddress(e.url);
             if (!target) { errors.push("only http and https addresses can be opened from the viewer"); continue; }
+            if (remote && !(await this.shows(target, true))) {
+              errors.push("a public view can't open pages on this machine or a private network");
+              continue;
+            }
             const r = await this.host.navigate(target);
             navigation = r;
             if (r.success === false) errors.push(r.error ?? r.message ?? "navigation did not land on that page");
@@ -396,13 +446,13 @@ export class LiveView {
     return { applied, errors, ...(navigation !== undefined ? { navigation } : {}) };
   }
 
-  private async layer(req: IncomingMessage, res: ServerResponse): Promise<void> {
+  private async layer(req: IncomingMessage, res: ServerResponse, remote: boolean): Promise<void> {
     const body = await readBody(req, 4096);
     let parsed: { name?: unknown; persona?: unknown } = {};
     try { parsed = JSON.parse(body ?? "{}"); } catch { return send(res, 400, { error: "not JSON" }); }
     const page = await this.host.getPage();
     // A file: listing's link labels are file names: no layers off http(s).
-    if (!viewable(page.url())) return send(res, 409, { error: "no layers on a page the viewer can't show" });
+    if (!(await this.shows(page.url(), remote))) return send(res, 409, { error: "no layers on a page the viewer can't show" });
     if (parsed.name === "targets") return send(res, 200, await computeTargetsLayer(page));
     if (parsed.name === "heatmap") {
       const persona = typeof parsed.persona === "string" && parsed.persona.length <= 80 ? parsed.persona : "first-timer";
@@ -463,4 +513,9 @@ function send(res: ServerResponse, status: number, data: unknown): void {
   if (res.headersSent) { res.end(); return; }
   res.writeHead(status, { "Content-Type": "application/json", "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff" });
   res.end(JSON.stringify(data));
+}
+
+function header(req: IncomingMessage, name: string): string | undefined {
+  const v = req.headers[name];
+  return typeof v === "string" ? v : undefined;
 }

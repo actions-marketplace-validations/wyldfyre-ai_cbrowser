@@ -91,17 +91,26 @@ export async function runViewCommand(ctx: PreBrowserContext): Promise<void> {
 
   const r = await sendToDaemon("viewStart");
   if (!r.success) { console.error(`Error: ${r.error}`); process.exit(1); }
-  const { key } = r.result as { key: string };
+  const { key, publicUrl } = r.result as { key: string; publicUrl?: string | null };
   const state = getDaemonState();
-  const link = `http://127.0.0.1:${state?.port ?? port}/view#k=${key}`;
+  const local = `http://127.0.0.1:${state?.port ?? port}/view#k=${key}`;
+  // The same key opens both: the public name goes through Cloudflare Access first.
+  const link = publicUrl ? `${publicUrl}#k=${key}` : local;
   const launcher = writeLauncher(getPaths().dataDir, link);
 
   const opened = options.open !== false && openInBrowser(launcher);
-  console.log(opened ? "Opening the live view in your browser." : "Open this link in a browser on this machine:");
-  console.log(`  ${link}`);
-  console.log("Anyone with this link can drive the browser. It answers only on 127.0.0.1 (reach it from elsewhere through an SSH forward) and lasts 12 hours, or until cbrowser view --stop or the daemon stops.");
-  const ssh = sshTunnelHint(state?.port ?? port);
-  if (ssh) console.log(ssh);
+  if (publicUrl) {
+    console.log(opened ? "Opening the live view in your browser." : "Open this link in any browser:");
+    console.log(`  ${link}`);
+    console.log(`On this machine: ${local}`);
+    console.log("The public link asks for your Cloudflare Access sign-in first, then this key. It can't open pages on this machine or a private network. It lasts 12 hours, or until cbrowser view --stop or the daemon stops.");
+  } else {
+    console.log(opened ? "Opening the live view in your browser." : "Open this link in a browser on this machine:");
+    console.log(`  ${link}`);
+    console.log("Anyone with this link can drive the browser. It answers only on 127.0.0.1 (reach it from elsewhere through an SSH forward) and lasts 12 hours, or until cbrowser view --stop or the daemon stops.");
+    const ssh = sshTunnelHint(state?.port ?? port);
+    if (ssh) console.log(ssh);
+  }
   // The daemon this run may have started holds a log pipe open in this process.
   process.exit(0);
 }
