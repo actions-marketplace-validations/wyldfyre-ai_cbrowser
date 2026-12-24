@@ -12,7 +12,7 @@
  */
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { createServer } from "node:net";
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { chromium, firefox } from "playwright";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -437,6 +437,39 @@ describe("cbrowser view", () => {
       const ctrl = await cli(dataDir, "navigate", `${base}/hit?k=gate&v=local`);
       expect(ctrl.code).toBe(0);
       expect(hits.some((h) => h.k === "gate" && h.v === "local")).toBe(true);
+    } finally {
+      await cli(dir, env, "daemon", "stop").catch(() => {});
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, TIMEOUT);
+
+  test("Anti: with CBROWSER_CHROMIUM_SANDBOX=1 Chromium runs sandboxed or not at all, never with --no-sandbox", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "cb-live-view-sandbox-"));
+    const env = { CBROWSER_CHROMIUM_SANDBOX: "1" };
+    try {
+      const p = await freePort();
+      expect((await cli(dir, env, "daemon", "start", "--port", String(p))).code).toBe(0);
+      const nav = await cli(dir, env, "navigate", `${base}/`);
+      if (nav.code !== 0) {
+        // A machine that can't give Chromium user namespaces refuses to launch: fail closed.
+        expect(nav.stdout + nav.stderr).toMatch(/sandbox/i);
+        return;
+      }
+      // Every process of this daemon's browser, found by its profile dir.
+      const procs = readdirSync("/proc").filter((d) => /^\d+$/.test(d)).map((pid) => {
+        try { return { pid, cmd: readFileSync(`/proc/${pid}/cmdline`, "utf8"), ppid: readFileSync(`/proc/${pid}/stat`, "utf8").split(") ")[1].split(" ")[1] }; } catch { return null; }
+      }).filter((x): x is { pid: string; cmd: string; ppid: string } => x !== null);
+      const root = procs.find((x) => x.cmd.includes(`--user-data-dir=${join(dir, "browser-state")}`) && !x.cmd.includes("--type="));
+      expect(root).toBeDefined();
+      const tree = new Set([root!.pid]);
+      for (let grew = true; grew;) { grew = false; for (const x of procs) if (tree.has(x.ppid) && !tree.has(x.pid)) { tree.add(x.pid); grew = true; } }
+      const mine = procs.filter((x) => tree.has(x.pid));
+      expect(mine.some((x) => x.cmd.includes("--no-sandbox"))).toBe(false);
+      const renderers = mine.filter((x) => x.cmd.includes("--type=renderer"));
+      expect(renderers.length).toBeGreaterThan(0);
+      // The namespace sandbox: each renderer in a user namespace of its own.
+      const self = readlinkSync("/proc/self/ns/user");
+      for (const r of renderers) expect(readlinkSync(`/proc/${r.pid}/ns/user`)).not.toBe(self);
     } finally {
       await cli(dir, env, "daemon", "stop").catch(() => {});
       rmSync(dir, { recursive: true, force: true });
