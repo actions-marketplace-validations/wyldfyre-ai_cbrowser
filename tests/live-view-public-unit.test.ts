@@ -99,6 +99,14 @@ describe("private addresses", () => {
     expect(await check.isPrivate("app.localhost")).toBe(true);
     expect(await check.isPrivate("[::1]")).toBe(true);
   });
+
+  test("this machine's own public address is refused, by literal and by a name that resolves to it", async () => {
+    const own = "198.100.1.1";
+    const check = new PrivateHostCheck(async (h) => (h === "self.test" ? [own] : ["93.184.216.34"]), Date.now, (ip) => ip !== own);
+    expect(await check.isPrivate(own)).toBe(true);
+    expect(await check.isPrivate("self.test")).toBe(true);
+    expect(await check.isPrivate("other.test")).toBe(false);
+  });
 });
 
 // --- LiveView with a fake page ----------------------------------------------

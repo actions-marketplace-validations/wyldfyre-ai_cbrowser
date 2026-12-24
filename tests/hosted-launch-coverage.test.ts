@@ -683,8 +683,11 @@ describe("every browser launch in src", () => {
     ts.forEachChild(sf, (node) => { if (ts.isFunctionDeclaration(node) && node.name?.text === "openBrowserRoute") fn = node; });
     const text = fn!.getText();
     const hostedPart = text.slice(text.indexOf("process.env[LOOPBACK_SWITCH]"));
-    expect(text.indexOf("if (!isHostedMode()) {")).toBeGreaterThan(0);
-    expect(text.indexOf("if (!isHostedMode()) {")).toBeLessThan(text.indexOf("process.env[LOOPBACK_SWITCH]"));
+    // The ungated branch is taken only off the hosted server and without the
+    // public view's CBROWSER_EGRESS_GATE=1: the switch can add the gate, never remove it.
+    const ungated = 'if (!isHostedMode() && process.env.CBROWSER_EGRESS_GATE !== "1") {';
+    expect(text.indexOf(ungated)).toBeGreaterThan(0);
+    expect(text.indexOf(ungated)).toBeLessThan(text.indexOf("process.env[LOOPBACK_SWITCH]"));
     expect(hostedPart).not.toContain("bypass");
     expect(hostedPart).not.toContain("startProxyForwarder");
     expect(hostedPart.split("return {").length - 1).toBe(2);

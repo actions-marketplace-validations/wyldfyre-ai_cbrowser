@@ -459,12 +459,18 @@ export async function runDaemonServer(
    */
   // A public view (CBROWSER_VIEW_PUBLIC_HOST and the Access settings) or none.
   // A partial set throws here, before the daemon listens: fail closed.
+  const publicView = publicViewConfigFromEnv();
+  // A browser a remote viewer steers goes through the egress gate, which
+  // refuses every connection (page, frame, redirect, worker, WebSocket) to
+  // this machine's own or a private address, checked at connect time. Set
+  // before the first command builds the browser.
+  if (publicView) process.env.CBROWSER_EGRESS_GATE = "1";
   const liveView = new LiveView({
     getPage: async () => (await getBrowser()).getPage(),
     navigate: async (url: string) => (await getBrowser()).navigate(url),
     engine: () => engine,
     activity: () => { resetIdleTimer(); },
-  }, { public: publicViewConfigFromEnv() });
+  }, { public: publicView });
 
   /**
    * Ceiling on a single command. A wedged command used to present as an

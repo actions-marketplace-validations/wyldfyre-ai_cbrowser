@@ -415,6 +415,34 @@ describe("cbrowser view", () => {
     }
   }, TIMEOUT);
 
+  test("Anti: a public view's browser can't load a page on this machine; the public link is printed", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "cb-live-view-public-"));
+    const env = {
+      CBROWSER_VIEW_PUBLIC_HOST: "view.example.test",
+      CBROWSER_VIEW_ACCESS_TEAM: "team.example.test",
+      CBROWSER_VIEW_ACCESS_AUD: "aud-test",
+    };
+    try {
+      const p = await freePort();
+      expect((await cli(dir, env, "daemon", "start", "--port", String(p))).code).toBe(0);
+      const before = hits.length;
+      const nav = await cli(dir, env, "navigate", `${base}/hit?k=gate&v=public`);
+      // The egress gate refuses 127.0.0.1 before any socket opens: no hit, no page.
+      expect(nav.code).not.toBe(0);
+      expect(hits.slice(before).some((h) => h.k === "gate")).toBe(false);
+      const v = await cli(dir, env, "view", "--no-open", "--port", String(p));
+      expect(v.code).toBe(0);
+      expect(v.stdout).toMatch(/https:\/\/view\.example\.test\/view#k=[A-Za-z0-9_-]+/);
+      // The control: the same page through a daemon without a public view loads.
+      const ctrl = await cli(dataDir, "navigate", `${base}/hit?k=gate&v=local`);
+      expect(ctrl.code).toBe(0);
+      expect(hits.some((h) => h.k === "gate" && h.v === "local")).toBe(true);
+    } finally {
+      await cli(dir, env, "daemon", "stop").catch(() => {});
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, TIMEOUT);
+
   test("an open viewer keeps the daemon from idling out; without one it stops", async () => {
     const p = await freePort();
     expect((await cli(idleDir, "daemon", "start", "--port", String(p), "--timeout", "3s")).code).toBe(0);

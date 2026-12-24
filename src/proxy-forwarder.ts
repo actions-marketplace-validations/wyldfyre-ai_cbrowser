@@ -545,9 +545,13 @@ function socksProxy(proxy: ProxyConfig): boolean {
  * only to http(s), so the browser gets the socks proxy itself, without a
  * bypass list, and the machine connects only to that proxy, whose address
  * pinHostedProxy already checked.
+ *
+ * CBROWSER_EGRESS_GATE=1 puts a non-hosted browser through the same gate: the
+ * daemon sets it for a public live view, whose browser a remote viewer steers
+ * and which must not reach this machine or its network (src/view/).
  */
 export async function openBrowserRoute(proxy: ProxyConfig | undefined): Promise<BrowserRoute> {
-  if (!isHostedMode()) {
+  if (!isHostedMode() && process.env.CBROWSER_EGRESS_GATE !== "1") {
     if (!proxy) return { proxy: undefined, forwarder: null, gated: false };
     const bypass = proxy.bypass?.join(",");
     // As a boolean: the guard's "is ProxyConfig" would leave nothing of the type below it.

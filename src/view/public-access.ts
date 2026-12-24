@@ -29,6 +29,7 @@ import { createPublicKey, verify as verifySignature, type JsonWebKey } from "nod
 import { lookup } from "node:dns/promises";
 import { isIP } from "node:net";
 import type { IncomingMessage } from "node:http";
+import { allowedEgressAddress } from "../egress.js";
 
 export interface PublicViewConfig {
   /** Lower-case host name, no port. */
@@ -59,7 +60,7 @@ export function publicViewConfigFromEnv(env: NodeJS.ProcessEnv = process.env): P
  */
 export function isRemoteRequest(req: IncomingMessage, cfg: PublicViewConfig | null): boolean {
   const h = req.headers;
-  if (h["cf-ray"] !== undefined || h["cf-connecting-ip"] !== undefined || h["cf-access-jwt-assertion"] !== undefined) return true;
+  if (h["cf-ray"] !== undefined || h["cf-connecting-ip"] !== undefined || h["cf-access-jwt-assertion"] !== undefined || h["x-forwarded-for"] !== undefined) return true;
   if (!cfg) return false;
   const host = (h.host ?? "").toLowerCase().replace(/:443$/, "");
   return host === cfg.host;
@@ -216,18 +217,31 @@ const HOST_CACHE_MS = 60_000;
  */
 export class PrivateHostCheck {
   private cache = new Map<string, { at: number; priv: boolean }>();
-  constructor(private resolve: Resolver = defaultResolver, private now: () => number = Date.now) {}
+  /**
+   * `allowed` is the egress gate's own rule by default (egress.ts), which also
+   * refuses this machine's own public addresses: from here, 192.0.2.1:8443
+   * is a service behind the firewall, not a website.
+   */
+  constructor(
+    private resolve: Resolver = defaultResolver,
+    private now: () => number = Date.now,
+    private allowed: (ip: string) => boolean = (ip) => allowedEgressAddress(ip),
+  ) {}
+
+  private blocked(ip: string): boolean {
+    return isPrivateAddress(ip) || !this.allowed(ip);
+  }
 
   async isPrivate(hostname: string): Promise<boolean> {
     const h = hostname.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.$/, "");
     if (h === "" || h === "localhost" || h.endsWith(".localhost") || h.endsWith(".local") || h.endsWith(".internal")) return true;
-    if (isIP(h)) return isPrivateAddress(h);
+    if (isIP(h)) return this.blocked(h);
     const hit = this.cache.get(h);
     if (hit && this.now() - hit.at < HOST_CACHE_MS) return hit.priv;
     let priv = true;
     try {
       const addrs = await this.resolve(h);
-      priv = addrs.length === 0 || addrs.some(isPrivateAddress);
+      priv = addrs.length === 0 || addrs.some((a) => this.blocked(a));
     } catch {
       priv = true;
     }
